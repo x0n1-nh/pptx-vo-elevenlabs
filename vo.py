@@ -11,11 +11,11 @@ Saves <name>_vo.pptx next to the original.
 Re-running is safe: audio is replaced, not duplicated, and only slides whose text changed
 are regenerated (and paid for). All options: python vo.py --help
 """
-import argparse, difflib, glob, hashlib, io, json, os, re, shutil, subprocess, sys, time, zipfile
+import argparse, difflib, glob, hashlib, heapq, io, json, os, re, shutil, subprocess, sys, tempfile, time, zipfile
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 try:
     sys.stdout.reconfigure(errors="replace")
@@ -84,6 +84,9 @@ CFG = {
     "pause_segment": 1.0,    # pause between two VO: lines on the same slide (max 3)
     "loudness": -16,         # integrated LUFS per slide: even volume across the deck
     "verify_threshold": 0.85,  # --verify: below this word match, the slide is flagged
+    "video_fps": 30,
+    "video_quality": 85,     # PowerPoint export quality, 1-100
+    "video_retries": 2,      # new PowerPoint exports when frames come out with wrong colours
 }
 
 
@@ -167,6 +170,16 @@ _PAREN_RE = re.compile(r"^\s*\([^)]*\)\s*")          # stage directions: (minute
 _QUOTED_RE = re.compile(r'^["“„«](.*)["”“»]\s*(\([^)]*\))?\s*$', re.S)
 _CLICK_RE = re.compile(r"^\(\s*(?:click|clic)\s*(\d+)\s*\)", re.I)
 _PAUSE_RE = re.compile(r"\[(?:pause|pausa):\s*([\d.,]+)\s*s?\]", re.I)
+_PLACEHOLDER_RE = re.compile(r"\[[^\[\]]+\]")           # [TEXT TO FILL IN], left over from a template
+
+
+def slide_placeholders(slide):
+    """Text between [square brackets] on the slide itself (not in the notes), e.g. a template's
+    '[COMPANY NAME]' never filled in."""
+    found = []
+    for p in slide._element.iter(q("a:p")):
+        found += _PLACEHOLDER_RE.findall("".join(t.text or "" for t in p.iter(q("a:t"))))
+    return list(dict.fromkeys(found))
 
 
 def _clean_segment(s):
@@ -595,10 +608,26 @@ def count_click_groups(slide):
     return 0 if lst is None else sum(1 for p in lst if _is_click_group(p))
 
 
+def _effect_length(ctn):
+    """Length of an animation effect in ms: the latest end among its behaviours."""
+    longest = 0
+    for c in ctn.iter(q("p:cTn")):
+        if c is ctn:
+            continue
+        cond = c.find(q("p:stCondLst") + "/" + q("p:cond"))
+        delay = int(cond.get("delay")) if cond is not None and (cond.get("delay") or "").isdigit() else 0
+        dur = int(c.get("dur")) if (c.get("dur") or "").isdigit() else 0
+        longest = max(longest, delay + dur)
+    return longest
+
+
 def retime_click_animations(slide, start_times_ms, group=None):
     """On-click animations of the main sequence become automatic: the k-th click starts at
     start_times_ms[k] from when the slide opens. Without this, with auto-advance PowerPoint
-    would fire them one per advTm interval (very long slides)."""
+    would fire them one per advTm interval (very long slides).
+    Returns when the last effect ends (ms from slide open), delays inside a click included: an item
+    shown "With Previous" a few seconds after its click must still be on screen before the slide
+    advances. Returns 0 if the slide has no click animations."""
     # PowerPoint's native layout: all effects go into the first sub-group of the auto-start group
     # (the audio's) as "With Previous", with delay = the target time.
     # ("After Previous" would not work: it would wait for the audio to end.)
@@ -613,6 +642,7 @@ def retime_click_animations(slide, start_times_ms, group=None):
     clicks = [p for p in ms_list if _is_click_group(p)]
     if not clicks:
         return 0
+    latest = 0
     if group is None:
         group = _auto_group(timing, ms, ms_list)
     glist = group.find(q("p:cTn")).find(q("p:childTnLst"))
@@ -632,12 +662,14 @@ def retime_click_animations(slide, start_times_ms, group=None):
                 cond, d_eff = delay_of(ectn)
                 if ectn is None or cond is None:
                     continue
-                cond.set("delay", str(t0 + d_inner + d_eff))
+                start = t0 + d_inner + d_eff
+                cond.set("delay", str(start))
+                latest = max(latest, start + _effect_length(ectn))
                 if ectn.get("nodeType") in ("clickEffect", "afterEffect", "withEffect"):
                     ectn.set("nodeType", "withEffect")
                 target.append(eff_par)
         ms_list.remove(par)
-    return len(clicks)
+    return latest
 
 
 def click_start_times(n_clicks, meta, lead_ms, dur_ms, resumes_ms=()):
@@ -777,6 +809,211 @@ def open_file(path):
             subprocess.Popen(["xdg-open", str(path)])
     except Exception as e:
         print(f"  (cannot open {path.name}: {e})")
+
+
+# --------------------------------------------------------------------------- video export (Windows + PowerPoint)
+
+POWERPOINT_EXPORT_PS1 = r"""
+param([string]$Deck, [string]$Out, [int]$Height = 1080, [int]$Fps = 30, [int]$Quality = 85,
+      [int]$TimeoutMinutes = 60)
+$ErrorActionPreference = "Stop"
+$alreadyOpen = @(Get-Process POWERPNT -ErrorAction SilentlyContinue).Count -gt 0
+$app = New-Object -ComObject PowerPoint.Application
+try {
+    if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Force }
+    $pres = $app.Presentations.Open($Deck, -1, 0, 0)        # read-only, no window
+    try {
+        # file, use recorded timings and narrations, default slide duration, height, fps, quality
+        $pres.CreateVideo($Out, -1, 5, $Height, $Fps, $Quality)
+        $t0 = Get-Date
+        do {
+            Start-Sleep -Seconds 2
+            $status = $pres.CreateVideoStatus                  # 1 running, 2 queued, 3 done, 4 failed
+            if (((Get-Date) - $t0).TotalMinutes -gt $TimeoutMinutes) { throw "export timed out" }
+        } while ($status -eq 1 -or $status -eq 2)
+        if ($status -ne 3) { throw "PowerPoint reported export status $status" }
+    }
+    finally { $pres.Saved = -1; $pres.Close() }
+}
+finally {
+    if (-not $alreadyOpen -and $app.Presentations.Count -eq 0) { $app.Quit() }
+    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($app) | Out-Null
+}
+"""
+
+
+def check_video_support():
+    if not sys.platform.startswith("win"):
+        raise VOError("Video export needs Windows with PowerPoint installed.",
+                      "Generate the deck here, then export it on a Windows PC with: python vo.py <deck>_vo.pptx "
+                      "--video-only (or File > Export > Create a Video in PowerPoint).")
+    if not shutil.which("powershell"):
+        raise VOError("PowerShell not found: it is needed to drive PowerPoint for the video export.")
+
+
+def export_with_powerpoint(pptx, mp4, height, cfg, timeout_min=60):
+    """Exports the deck to MP4 with PowerPoint (COM, through PowerShell), using the slide timings and audio."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ps1 = Path(tmp, "export.ps1")
+        ps1.write_text(POWERPOINT_EXPORT_PS1, encoding="utf-8")
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                "-File", str(ps1), "-Deck", str(Path(pptx).resolve()),
+                                "-Out", str(Path(mp4).resolve()), "-Height", str(height),
+                                "-Fps", str(cfg["video_fps"]), "-Quality", str(cfg["video_quality"]),
+                                "-TimeoutMinutes", str(timeout_min)],
+                               capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                               timeout=timeout_min * 60 + 120)
+        except subprocess.TimeoutExpired:
+            raise VOError(f"PowerPoint did not finish exporting {Path(pptx).name} in {timeout_min} minutes.")
+    if r.returncode or not audio_ok(mp4):
+        detail = (r.stderr or r.stdout or "").strip().splitlines()
+        raise VOError(f"PowerPoint could not export {Path(pptx).name}: {' '.join(detail[-3:]) or 'no details'}",
+                      "Close the deck in PowerPoint if it is open, and check that PowerPoint is installed "
+                      "and activated.")
+
+
+# Flashes: PowerPoint's export sometimes encodes single frames with wrong colours (pink, green,
+# inverted). They are in PowerPoint's own output. A flash is a short run of frames that differs from
+# the previous one and then goes back, or that differs from both neighbours on a slide change.
+_FW, _FH = 64, 36                 # frames are compared at this size
+_FLASH_MAX_RUN = 3                # longest flash, in frames
+_FLASH_MAX_SECONDS = 0.2          # an isolated frame longer than this is a still slide, not a flash
+_FLASH_RETURN = 6                 # minimum change to suspect a flash
+_FLASH_CUT = 25                   # flash right on a slide change: different from before and after
+
+
+def _frame_diff(a, b):
+    """Mean of the 1% of samples (Y, U and V) that change the most between two frames."""
+    if a == b:
+        return 0.0
+    return sum(heapq.nlargest(60, (abs(x - y) for x, y in zip(a, b)))) / 60
+
+
+def find_flashes(video):
+    """(frames, flashes, doubtful): flashes and doubtful are [(frame index, seconds, length in frames,
+    difference)]. Doubtful frames are isolated but long: almost always a still slide, worth a look."""
+    size = _FW * _FH * 3
+    p = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-an", "-vf",
+                        f"scale={_FW}:{_FH}:flags=area,format=yuv444p", "-fps_mode", "passthrough",
+                        "-f", "rawvideo", "-"], capture_output=True, stdin=subprocess.DEVNULL, timeout=1800)
+    if p.returncode or not p.stdout:
+        raise VOError(f"ffmpeg cannot read {Path(video).name}: {p.stderr.decode(errors='replace')[-300:]}")
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                        "frame=best_effort_timestamp_time", "-of", "csv=p=0", str(video)],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
+    times = []
+    for x in r.stdout.split():
+        try:
+            times.append(float(x.strip(",")))
+        except ValueError:
+            times.append(times[-1] + 1 / 30 if times else 0.0)
+    fr = [p.stdout[i:i + size] for i in range(0, len(p.stdout) - size + 1, size)]
+    if len(times) != len(fr):
+        raise VOError(f"{Path(video).name}: {len(fr)} frames but {len(times)} timestamps.")
+    flashes, doubtful = [], []
+
+    def add(i, k, d):
+        end = times[i + k] if i + k < len(times) else times[-1] + 1 / 30
+        (doubtful if end - times[i] > _FLASH_MAX_SECONDS else flashes).append((i, times[i], k, round(d, 1)))
+
+    # a wrong first frame: different from the second, while the video then stands still
+    if len(fr) > 2 and _frame_diff(fr[0], fr[1]) > _FLASH_CUT and _frame_diff(fr[1], fr[2]) < 4:
+        add(0, 1, _frame_diff(fr[0], fr[1]))
+    i = 1
+    while i < len(fr):
+        d = _frame_diff(fr[i - 1], fr[i])
+        found = 0
+        if d > _FLASH_RETURN:
+            for k in range(1, _FLASH_MAX_RUN + 1):
+                if i + k >= len(fr):                       # flash on the very last frames
+                    found = len(fr) - i if d > _FLASH_CUT else 0
+                    break
+                if _frame_diff(fr[i - 1], fr[i + k]) < d * 0.35:   # it goes back to how it was
+                    found = k
+                    break
+                still = i + k + 1 >= len(fr) or _frame_diff(fr[i + k], fr[i + k + 1]) < 4
+                # on a slide change: only if the picture was standing still before, otherwise the last
+                # frames of an animation that runs up to the change would be taken for a flash
+                was_still = i < 2 or _frame_diff(fr[i - 2], fr[i - 1]) < 4
+                if d > _FLASH_CUT and still and was_still and _frame_diff(fr[i + k - 1], fr[i + k]) > _FLASH_CUT:
+                    found = k
+                    break
+        if found:
+            add(i, found, d)
+            i += found
+        i += 1
+    return len(fr), flashes, doubtful
+
+
+def repair_flashes(video, flashes, out, fps):
+    """Drops the faulty frames (the previous frame stays on screen) and re-encodes; audio is copied."""
+    sel = "+".join(f"between(n,{i},{i + k - 1})" for i, _, k, _ in flashes)
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vf", f"select='not({sel})',fps={fps}",
+         "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
+         "-c:a", "copy", "-movflags", "+faststart", str(out)], timeout=3600)
+
+
+def deck_timing_s(pptx):
+    """Expected video length: the advance times of the visible slides (None if a slide has none)."""
+    total = 0
+    for slide in Presentation(str(pptx)).slides:
+        if slide._element.get("show") == "0":
+            continue
+        t = slide._element.find(".//" + q("p:transition"))
+        if t is None or not (t.get("advTm") or "").isdigit():
+            return None
+        total += int(t.get("advTm"))
+    return total / 1000
+
+
+def _clock(t):
+    return f"{int(t // 60)}:{t % 60:05.2f}"
+
+
+def export_video(pptx, mp4, args, cfg, exporter=None):
+    """PowerPoint export, then the flash check: re-export up to video_retries times, drop the frames
+    that are still wrong, check again. Returns True if the final video is clean."""
+    exporter = exporter or export_with_powerpoint
+    pptx, mp4 = Path(pptx), Path(mp4)
+    expected = deck_timing_s(pptx)
+    print(f"\n{pptx.name} -> {mp4.name}")
+    if expected is None:
+        print("  note: some slides have no automatic timing: PowerPoint shows them for 5 s each")
+    print("  exporting with PowerPoint (it takes a while)...", flush=True)
+    exporter(pptx, mp4, args.video_height, cfg)
+    print("  checking for flashes (frames with wrong colours)...", flush=True)
+    _, fl, doubtful = find_flashes(mp4)
+    for attempt in range(cfg["video_retries"]):
+        if not fl:
+            break
+        print(f"  {len(fl)} flash(es) from PowerPoint, exporting again ({attempt + 1}/{cfg['video_retries']})...",
+              flush=True)
+        retry = mp4.with_name(mp4.stem + ".retry" + mp4.suffix)
+        exporter(pptx, retry, args.video_height, cfg)
+        _, fl2, doubtful2 = find_flashes(retry)
+        if len(fl2) < len(fl):
+            retry.replace(mp4)
+            fl, doubtful = fl2, doubtful2
+        else:
+            retry.unlink(missing_ok=True)
+    if fl:
+        print(f"  removing {len(fl)} flash(es) at " + ", ".join(_clock(t) for _, t, _, _ in fl), flush=True)
+        fixed = mp4.with_name(mp4.stem + ".fixed" + mp4.suffix)
+        repair_flashes(mp4, fl, fixed, cfg["video_fps"])
+        fixed.replace(mp4)
+        _, fl, doubtful = find_flashes(mp4)
+    length = probe_duration(mp4)
+    print(f"  saved {mp4.name}: {length / 60:.1f} min, {mp4.stat().st_size / 1048576:.1f} MB")
+    ok = not fl
+    if fl:
+        print("   - flashes still in the video at " + ", ".join(_clock(t) for _, t, _, _ in fl)
+              + ": export it again, or cut those frames by hand")
+    for _, t, _, _ in doubtful:
+        print(f"   - worth a look at {_clock(t)}: an isolated frame that stays on screen, usually a still slide")
+    if expected is not None and abs(length - expected) > 3:
+        print(f"   - the video lasts {length:.1f} s, the slide timings add up to {expected:.1f} s")
+    return ok
 
 
 # --------------------------------------------------------------------------- transcript import
@@ -952,9 +1189,13 @@ def plan_deck(path, args, cfg, voice_id):
         if len(text) > MAX_CHARS_PER_SLIDE:
             raise VOError(f"{path.name}, slide {i}: {len(text)} characters, too long for one request.",
                           f"Split it across slides (max {MAX_CHARS_PER_SLIDE} characters).", fatal=False)
+        # with eleven_v3, [brackets] are audio tags ([whispers], [laughs]...), not placeholders
+        ph_vo = [] if cfg["model_id"] == "eleven_v3" else \
+            list(dict.fromkeys(_PLACEHOLDER_RE.findall(re.sub(r"<break[^>]*>", "", text))))
         slides.append({"n": i, "text": text if sel else "", "key": k, "cached": cached, "sel": sel,
                        "starts": starts, "source": source,
-                       "hidden": slide._element.get("show") == "0"})
+                       "hidden": slide._element.get("show") == "0",
+                       "ph_vo": ph_vo if sel else [], "ph_slide": slide_placeholders(slide) if sel else []})
     todo = [s for s in slides if s["text"] and not s["cached"]]
     return {"path": path, "prs": prs, "out": out, "cache": cache, "slides": slides, "todo": todo,
             "chars": sum(len(s["text"]) for s in todo)}
@@ -973,6 +1214,12 @@ def print_plan(p):
     else:
         src = sorted({s["source"] for s in shown})
         print(f"  text read from: {', '.join(src)}")
+    ph = [(s["n"], "voice", t) for s in p["slides"] for t in s["ph_vo"]] + \
+         [(s["n"], "slide", t) for s in p["slides"] for t in s["ph_slide"]]
+    if ph:
+        print(f"  placeholders still to fill in: {len(ph)}")
+        for n, where, t in sorted(ph):
+            print(f"    slide {n:>2} ({where})  {t}")
     print(f"  to generate: {len(p['todo'])} audio clips, ~{p['chars']} credits")
 
 
@@ -991,7 +1238,8 @@ def build_deck(p, args, cfg, key, voice_id):
                 silent_ms = int(cfg["silent_slide"] * 1000)
                 nclk = count_click_groups(slide)
                 if nclk:
-                    retime_click_animations(slide, click_start_times(nclk, [], 0, silent_ms)[0])
+                    end = retime_click_animations(slide, click_start_times(nclk, [], 0, silent_ms)[0])
+                    silent_ms = max(silent_ms, end + int(cfg["tail"] * 1000))
                     retimed.append(s["n"])
                 set_advance(slide, silent_ms)
             continue
@@ -1043,10 +1291,13 @@ def build_deck(p, args, cfg, key, voice_id):
                 times, note = click_start_times(nclk, s["starts"], lead, dur_ms, resumes)
                 if note:
                     warn.append(f"slide {s['n']}: {note}")
-                retime_click_animations(slide, times, group)
+                end = retime_click_animations(slide, times, group)
                 retimed.append(s["n"])
                 # the last element to appear must also stay on screen for at least 'tail' seconds
-                s["adv"] = max(s["adv"], times[-1] + int(cfg["tail"] * 1000))
+                s["adv"] = max(s["adv"], max(times[-1], end) + int(cfg["tail"] * 1000))
+                if end > lead + dur_ms:
+                    warn.append(f"slide {s['n']}: the last animation ends {(end - lead - dur_ms) / 1000:.1f} s "
+                                f"after the voice, so the slide stays on screen longer")
             set_advance(slide, s["adv"])
         done += 1
         check = ""
@@ -1103,7 +1354,8 @@ def build_deck(p, args, cfg, key, voice_id):
                     f"retry: the others are cached and will not be charged again.")
     for w in warn:
         print("   - " + w)
-    if args.open:
+    p["saved"] = out
+    if args.open and not args.video:
         open_file(out)
     return not failed
 
@@ -1171,6 +1423,8 @@ examples:
   python vo.py course.pptx --verify --verify-language it
                                               generate, then check every clip with whisper
   python vo.py course.pptx --import notes.txt write a dictated transcript into the notes
+  python vo.py course.pptx --video            generate, then export an MP4 (Windows + PowerPoint)
+  python vo.py course_vo.pptx --video-only    export a deck you already generated
   python vo.py --check                        check key, voice, ffmpeg and credits
   python vo.py --voices                       list voices with their IDs
 
@@ -1209,6 +1463,8 @@ def build_parser():
     opt(g, ["--slides"], ["--slide"], metavar="N", help="only these slides, e.g. 3 or 1,4-6")
     opt(g, ["--regenerate"], ["--rigenera"], action="store_true", help="ignore the cache and regenerate (costs credits)")
     opt(g, ["--fake"], action="store_true", help="fake audio (tones), no credits: for testing")
+    opt(g, ["--allow-placeholders"], ["--ignora-segnaposto"], action="store_true",
+        help="generate even if [placeholders] are left in the VO: text (they will be read aloud)")
     g = ap.add_argument_group("voice")
     opt(g, ["--voice"], ["--voce"], metavar="ID", help="voice ID (default: ELEVENLABS_VOICE_ID)")
     opt(g, ["--model"], ["--modello"], metavar="ID", help=f"model (default: {CFG['model_id']})")
@@ -1235,6 +1491,13 @@ def build_parser():
         help="whisper model name or local folder (default: small)")
     opt(g, ["--verify-language"], metavar="CODE",
         help="language of the voiceover, e.g. it or en (default: auto-detect; set it for short clips)")
+    g = ap.add_argument_group("video (Windows with PowerPoint installed)")
+    opt(g, ["--video"], action="store_true",
+        help="after generating, export the deck to MP4 with PowerPoint and remove its faulty frames")
+    opt(g, ["--video-only"], action="store_true",
+        help="export the given decks to MP4 as they are, without generating audio")
+    opt(g, ["--video-height"], type=int, metavar="PX", default=1080,
+        help="video height: 720, 1080, 1440 or 2160 (default 1080)")
     g = ap.add_argument_group("files")
     opt(g, ["--import"], dest="import_file", metavar="FILE",
         help="write a transcript (voice-2-notes, or any text with --- between slides) into the speaker "
@@ -1299,8 +1562,27 @@ def main():
         cmd_import(decks[0], args.import_file, args)
         return 0
 
+    if args.video or args.video_only:
+        if args.video_height not in (720, 1080, 1440, 2160):
+            raise VOError("--video-height must be 720, 1080, 1440 or 2160.")
+        if args.video and args.manual:
+            raise VOError("--video needs slides that advance on their own: remove --manual.")
+        check_video_support()                  # before spending any credit
+
     check_ffmpeg()
     decks = expand_decks(args.deck)
+    if args.video_only:
+        ok = True
+        for d in decks:
+            try:
+                open_deck(d)
+                ok &= export_video(d, d.with_suffix(".mp4"), args, cfg)
+            except VOError as e:
+                if e.fatal:
+                    raise
+                print(f"\n{d.name}\n  ERROR: {e}" + (f"\n  Fix: {e.hint}" if e.hint else ""))
+                ok = False
+        return 0 if ok else 1
     if args.output and len(decks) > 1:
         raise VOError("-o/--output works with a single deck only.", "Without -o each deck becomes <name>_vo.pptx.")
     if not args.fake and not args.preview:
@@ -1325,6 +1607,16 @@ def main():
         print(f"\nTotal: {sum(len(p['todo']) for p in plans)} audio clips to generate, ~{need} credits")
     if args.preview or not plans:
         return 1 if errors else 0
+
+    # placeholders in the VO: text would be read aloud: stop before spending anything
+    ph_vo = sum(len(s["ph_vo"]) for p in plans for s in p["slides"])
+    if ph_vo and not args.allow_placeholders:
+        if not args.fake:
+            raise VOError(f"{ph_vo} placeholder(s) in [square brackets] are still in the VO: text, and the voice "
+                          f"would read them aloud. No credits spent.",
+                          "Fill them in (they are listed above), or run with --allow-placeholders if the "
+                          "brackets are meant to be read.")
+        print(f"Note: {ph_vo} placeholder(s) left in the VO: text (allowed with --fake, no credits spent)")
 
     # 2. account checks
     if need and not args.fake:
@@ -1362,12 +1654,27 @@ def main():
     for p in plans:
         print(f"\n{p['path'].name}")
         try:
-            ok &= build_deck(p, args, cfg, key, voice_id)
+            built = build_deck(p, args, cfg, key, voice_id)
+            ok &= built
         except VOError as e:
             if e.fatal:
                 raise
             print(f"  ERROR: {e}" + (f"\n  Fix: {e.hint}" if e.hint else ""))
-            ok = False
+            ok = built = False
+        if args.video and p.get("saved"):
+            if not built:
+                print("  video not exported: some slides have no audio yet. Run again, then add --video.")
+                continue
+            try:
+                video_ok = export_video(p["saved"], p["saved"].with_suffix(".mp4"), args, cfg)
+                ok &= video_ok
+                if args.open and video_ok:
+                    open_file(p["saved"].with_suffix(".mp4"))
+            except VOError as e:
+                if e.fatal:
+                    raise
+                print(f"  ERROR: {e}" + (f"\n  Fix: {e.hint}" if e.hint else ""))
+                ok = False
     return 0 if ok and not errors else 1
 
 

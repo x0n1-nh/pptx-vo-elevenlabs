@@ -29,12 +29,13 @@ Regenerate it with <code>tools/record_demo.py</code>.</sub>
 
 - Python 3.9 or later
 - [ffmpeg](https://ffmpeg.org/) on the PATH (`winget install ffmpeg` · `brew install ffmpeg` · `sudo apt install ffmpeg`)
+- Only for the video export: Windows with PowerPoint installed
 - An [ElevenLabs](https://elevenlabs.io) account with an API key
 
 ## Installation
 
 ```bash
-git clone https://github.com/x0n1-nh/pptx-vo-elevenlabs.git
+git clone https://github.com/<user>/pptx-vo-elevenlabs.git
 cd pptx-vo-elevenlabs
 pip install -r requirements.txt
 ```
@@ -89,6 +90,14 @@ VO: (click 2) "Then add any occasional income."
 
 Slides without `VO:` stay on screen in silence for 4 seconds (`--silent-slide`).
 
+**Placeholders.** If you start from a template, text in `[SQUARE BRACKETS]` that was never filled in
+would be read aloud by the voice. `--preview` lists every placeholder left, on the slides and in the
+`VO:` text, and the script refuses to spend credits while any is left in the `VO:` text.
+`--allow-placeholders` overrides the check when the brackets are meant to be read. Placeholders on
+the slide itself are only reported, since brackets there can be legitimate (`[1]`). With the
+`eleven_v3` model the check is off, because that model uses brackets for audio tags such as
+`[whispers]`.
+
 The voiceover can be in any language supported by the chosen ElevenLabs model
 (`eleven_multilingual_v2` by default).
 
@@ -103,6 +112,7 @@ python vo.py course.pptx --manual --open    # advance on click, then open the re
 python vo.py course.pptx --fake             # fake audio: test the structure without credits
 python vo.py course.pptx --verify --verify-language it   # check every clip with whisper
 python vo.py course.pptx --import notes.txt # write a dictated transcript into the notes
+python vo.py course.pptx --video            # generate, then export an MP4 (Windows + PowerPoint)
 ```
 
 `python vo.py --help` lists every option: voice and model, speed and stability, pauses, cache,
@@ -116,6 +126,10 @@ With auto-advance, on-click animations become automatic and start together with 
 1. lines tagged `(click N)`: click N starts when that line starts;
 2. no tags: the last N clicks go on the last N lines;
 3. otherwise: spread evenly over the duration of the voice.
+
+Items shown a few seconds after their click ("With Previous" plus a delay) are taken into account:
+the slide stays on screen until the last one has appeared, plus the usual 2 seconds of tail, even
+when that is after the end of the voice. The script tells you when this happens.
 
 With `--manual`, animations stay on click and slides advance on click only. The audio still
 plays automatically.
@@ -161,7 +175,7 @@ the words that differ, so you know which ones to listen to before you deliver:
 
 ```
   [100%] slide 4: done (9.9 s, check 72% !)
-   - slide 4: the audio matches the text at 72%: "phishing" heard as "fishing"; missing "the link"
+   - slide 4: the audio matches the text at 72%: "gross" heard as "grows"; missing "salary"
    - audio check: 4 of 5 slides match the text, 1 to listen to (see above)
 ```
 
@@ -172,6 +186,37 @@ clips, where automatic language detection is unreliable. The check also runs on 
 
 A low score is a reason to listen, not proof of an error: numbers written as digits ("3") and
 heard as words ("three"), names and acronyms often lower the score on audio that is fine.
+
+## Exporting a video
+
+On Windows with PowerPoint installed, `--video` exports the deck to MP4 right after generating it,
+with the voice, the timings and the animations, and `--video-only` exports a deck you already
+generated:
+
+```bash
+python vo.py course.pptx --video                    # course_vo.pptx and course_vo.mp4
+python vo.py course_vo.pptx --video-only            # export only, no audio generation
+python vo.py course.pptx --video --video-height 720 # smaller file (default 1080)
+```
+
+PowerPoint's own video export sometimes encodes single frames with the wrong colours: pink, green
+or inverted flashes that last one to three frames. They come from PowerPoint, not from the player.
+After every export the script scans the video for them. If it finds any, it exports again (up to
+twice) and keeps the cleaner result; flashes that survive are removed by dropping those frames, so
+the previous frame stays on screen for a moment and the length does not change. The video is then
+checked once more.
+
+Two things are reported but not changed:
+
+- **An isolated frame that stays on screen for a while.** PowerPoint sometimes writes a still slide
+  as a single long frame; it looks like a flash to the scan but is not one. The script gives you
+  the time so you can take a look.
+- **A length that does not match the slide timings** by more than 3 seconds.
+
+The export runs PowerPoint in the background, opening the deck read-only, and takes a few minutes
+per deck. Close the `_vo.pptx` in PowerPoint before exporting. `--video` and `--manual` cannot be
+combined: a video needs slides that advance on their own. Without PowerPoint, export the video from
+PowerPoint itself (File › Export › Create a Video), on any PC that has it.
 
 ## How it works
 
@@ -207,6 +252,8 @@ re-run.
   to the real pauses in the audio. On very short lines it can be off by a few tenths of a second.
 - Check the result in PowerPoint: the OOXML validator does not guarantee that every PowerPoint
   version plays it the same way.
+- The flash scan is tuned for slides, which stand still most of the time. On decks full of motion
+  (embedded videos, long animations) look at the result yourself.
 
 ## Tests
 
@@ -218,8 +265,9 @@ pytest
 ```
 
 They cover reading comments and notes, embedding, cache, re-runs, animation sync, manual mode,
-transcript import, the audio check and the error cases: credits exhausted, 429, 5xx, invalid key,
-unknown voice, locked or broken files. The audio check runs against a stand-in for faster-whisper,
+transcript import, the audio check, placeholders, animation timing, the flash scan and repair
+(on synthetic videos, with PowerPoint simulated) and the error cases: credits exhausted, 429, 5xx,
+invalid key, unknown voice, locked or broken files. The audio check runs against a stand-in for faster-whisper,
 so the tests need no model download.
 
 The demo GIF is regenerated with `python tools/record_demo.py` (Linux or macOS, also needs
