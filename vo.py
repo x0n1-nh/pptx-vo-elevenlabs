@@ -1184,7 +1184,8 @@ def plan_deck(path, args, cfg, voice_id):
         text, starts, source = slide_vo_text(slide, cfg)
         sel = wanted is None or i in wanted
         k = hashlib.sha1(json.dumps([text, voice_id, cfg["model_id"], cfg["voice_settings"],
-                                     "fake" if args.fake else "el"], sort_keys=True).encode()).hexdigest()[:16]
+                                     "fake" if args.fake else "el"], sort_keys=True).encode(),
+                         usedforsecurity=False).hexdigest()[:16]  # cache key, not a security use
         cached = bool(text) and not args.regenerate and audio_ok(cache / f"{k}.raw.mp3")
         if len(text) > MAX_CHARS_PER_SLIDE:
             raise VOError(f"{path.name}, slide {i}: {len(text)} characters, too long for one request.",
