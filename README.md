@@ -42,7 +42,7 @@ pip install -r requirements.txt
 
 ## Configuration
 
-Copy `.env.example` to `.env` and fill in the key and the voice:
+Copy `.env.example` to `.env` and fill in the key and the voice. `.env` is in `.gitignore`, so it stays out of commits:
 
 ```ini
 ELEVENLABS_API_KEY=your-key
@@ -272,6 +272,10 @@ so the tests need no model download.
 
 The demo GIF is regenerated with `python tools/record_demo.py` (Linux or macOS, also needs
 `pip install pyte Pillow`). It uses the same fake server.
+
+## Security
+
+How the API key and your texts are handled, and how to report a problem: [SECURITY.md](SECURITY.md).
 
 ## License
 
