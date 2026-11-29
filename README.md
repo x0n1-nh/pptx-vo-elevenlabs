@@ -27,7 +27,7 @@ Regenerate it with <code>tools/record_demo.py</code>.</sub>
 
 ## Requirements
 
-- Python 3.9 or later
+- Python 3.10 or later
 - [ffmpeg](https://ffmpeg.org/) on the PATH (`winget install ffmpeg` · `brew install ffmpeg` · `sudo apt install ffmpeg`)
 - Only for the video export: Windows with PowerPoint installed
 - An [ElevenLabs](https://elevenlabs.io) account with an API key
